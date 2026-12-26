@@ -140,12 +140,15 @@
     /* Roaming EcoCAR Cadillac LYRIQ Mascot */
     .roaming-car-wrapper {
       position: fixed;
+      top: 0;
+      left: 0;
       z-index: 50;
       width: 175px;
       height: 62.5px;
       pointer-events: auto;
       cursor: pointer;
       user-select: none;
+      will-change: transform;
       filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.45));
     }
     .roaming-car-wrapper:hover {
@@ -1648,7 +1651,7 @@
     });
 
     // ============================================================================
-    // ROAMING ECOCAR CADILLAC LYRIQ MASCOT (CONTINUOUS ROLLING & SMOOTH TURNING)
+    // ROAMING ECOCAR CADILLAC LYRIQ MASCOT (CONTINUOUS C2-SMOOTH CIRCUIT)
     // ============================================================================
     let carDistance = 0;
     let wheelRotationDeg = 0;
@@ -1658,27 +1661,100 @@
     let isCarHovered = false;
     let currentHoverMultiplier = 1.0; // 1.0 = full cruising speed, 0.0 = fully stopped
 
+    // Precompute a unit C2-continuous 90-degree clothoid corner lookup table:
+    // Curvature ramps smoothly from 0 -> steady arc -> 0 so position, velocity,
+    // and steering rotation are 100% continuous at all 4 corners (including wraparound).
+    const CORNER_TABLE_STEPS = 200;
+    const CORNER_TABLE = (() => {
+      const N = CORNER_TABLE_STEPS;
+      const du = 1 / N;
+      const theta = new Float64Array(N + 1);
+      const rawF = new Float64Array(N + 1);
+      const rawG = new Float64Array(N + 1);
+
+      function curvatureWeight(u) {
+        if (u <= 0 || u >= 1) return 0;
+        const ramp = 0.25;
+        if (u < ramp) return (1 - Math.cos((u / ramp) * Math.PI)) / 2;
+        if (u > 1 - ramp) return (1 - Math.cos(((1 - u) / ramp) * Math.PI)) / 2;
+        return 1;
+      }
+
+      const rawTheta = new Float64Array(N + 1);
+      for (let i = 0; i < N; i++) {
+        rawTheta[i + 1] = rawTheta[i] + curvatureWeight((i + 0.5) * du) * du;
+      }
+      const totalWeight = rawTheta[N];
+      const halfPi = Math.PI / 2;
+      for (let i = 0; i <= N; i++) {
+        theta[i] = (rawTheta[i] / totalWeight) * halfPi;
+      }
+
+      for (let i = 0; i < N; i++) {
+        const thMid = 0.5 * (theta[i] + theta[i + 1]);
+        rawF[i + 1] = rawF[i] + Math.cos(thMid) * du;
+        rawG[i + 1] = rawG[i] + Math.sin(thMid) * du;
+      }
+
+      const I = 0.5 * (rawF[N] + rawG[N]);
+      const f = new Float64Array(N + 1);
+      const g = new Float64Array(N + 1);
+      const deg = new Float64Array(N + 1);
+      for (let i = 0; i <= N; i++) {
+        f[i] = rawF[i] / I;
+        g[i] = rawG[i] / I;
+        deg[i] = (theta[i] * 180) / Math.PI;
+      }
+      f[0] = 0; g[0] = 0; deg[0] = 0;
+      f[N] = 1; g[N] = 1; deg[N] = 90;
+
+      return { f, g, deg, arcRatio: 1 / I };
+    })();
+
+    function sampleCorner(u) {
+      const clamped = Math.max(0, Math.min(1, u));
+      const pos = clamped * CORNER_TABLE_STEPS;
+      const idx = Math.min(CORNER_TABLE_STEPS - 1, Math.floor(pos));
+      const frac = pos - idx;
+      return {
+        f: CORNER_TABLE.f[idx] + (CORNER_TABLE.f[idx + 1] - CORNER_TABLE.f[idx]) * frac,
+        g: CORNER_TABLE.g[idx] + (CORNER_TABLE.g[idx + 1] - CORNER_TABLE.g[idx]) * frac,
+        deg: CORNER_TABLE.deg[idx] + (CORNER_TABLE.deg[idx + 1] - CORNER_TABLE.deg[idx]) * frac
+      };
+    }
+
     function getTrackGeometry(vw, vh, cw, ch) {
       // Respect the sticky navigation bar height so the car rides underneath it
       const header = document.querySelector('header');
       const topY = header ? header.offsetHeight : 80;
 
-      // Wide, sweeping corner curve radius for natural turning
-      const r = Math.min(120, Math.max(40, Math.floor(((vh - topY) - ch) / 3)));
+      // Exact center-line boundaries so the tires stay flush to all 4 edges:
+      const minX = ch / 2;
+      const maxX = vw - ch / 2;
+      const minY = topY + ch / 2;
+      const maxY = vh - ch / 2;
 
-      // 4 straight path lengths:
-      const L_bottom = Math.max(10, vw - cw - 2 * r);
-      const L_left   = Math.max(10, (vh - topY) - ch - 2 * r);
-      const L_top    = Math.max(10, vw - cw - 2 * r);
-      const L_right  = Math.max(10, (vh - topY) - ch - 2 * r);
+      const spanX = Math.max(40, maxX - minX);
+      const spanY = Math.max(40, maxY - minY);
 
-      // Arc length of a 90-degree corner:
-      const cornerLen = (Math.PI / 2) * r; // ~188.5px per corner
+      // Wide, sweeping corner setback radius for natural turning
+      const maxSafeR = Math.max(10, Math.floor(Math.min(spanX, spanY) / 2 - 10));
+      const r = Math.min(145, maxSafeR);
+
+      // 4 straight path lengths between corner tangency points:
+      const L_bottom = Math.max(0, spanX - 2 * r);
+      const L_left   = Math.max(0, spanY - 2 * r);
+      const L_top    = L_bottom;
+      const L_right  = L_left;
+
+      // Exact unit-speed arc length of each 90-degree clothoid corner:
+      const cornerLen = r * CORNER_TABLE.arcRatio;
 
       const totalPerimeter = L_bottom + cornerLen + L_left + cornerLen + L_top + cornerLen + L_right + cornerLen;
 
       return {
         vw, vh, cw, ch, r, topY,
+        minX, maxX, minY, maxY,
         L_bottom, L_left, L_top, L_right,
         cornerLen,
         totalPerimeter
@@ -1709,29 +1785,30 @@
       const s4 = c3 + geo.L_right;
       const c4 = s4 + geo.cornerLen; // totalPerimeter
 
-      // Continuous harmonic speed profile:
-      // Uses a smooth cosine curve for natural, gentle deceleration in turns:
-      // In the middle of corners, speed dips gracefully to ~75% without sudden braking
-      const dInLap = carDistance % geo.totalPerimeter;
-      let cornerFactor = 0; // 0 on straightaways, up to 1 at apex of corner
+      // Raised-cosine (C1-smooth) corner slowdown profile:
+      // Zero derivative at corner entry & exit for completely jerk-free speed transitions
+      const dInLap = ((carDistance % geo.totalPerimeter) + geo.totalPerimeter) % geo.totalPerimeter;
+      let cornerU = -1;
 
       if (dInLap >= s1 && dInLap < c1) {
-        cornerFactor = Math.sin(((dInLap - s1) / geo.cornerLen) * Math.PI);
+        cornerU = (dInLap - s1) / geo.cornerLen;
       } else if (dInLap >= s2 && dInLap < c2) {
-        cornerFactor = Math.sin(((dInLap - s2) / geo.cornerLen) * Math.PI);
+        cornerU = (dInLap - s2) / geo.cornerLen;
       } else if (dInLap >= s3 && dInLap < c3) {
-        cornerFactor = Math.sin(((dInLap - s3) / geo.cornerLen) * Math.PI);
+        cornerU = (dInLap - s3) / geo.cornerLen;
       } else if (dInLap >= s4 && dInLap < c4) {
-        cornerFactor = Math.sin(((dInLap - s4) / geo.cornerLen) * Math.PI);
+        cornerU = (dInLap - s4) / geo.cornerLen;
       }
 
+      const cornerFactor = cornerU >= 0 ? (1 - Math.cos(cornerU * 2 * Math.PI)) / 2 : 0;
+
       const avgSpeed = geo.totalPerimeter / LAP_DURATION_SECONDS;
-      // Gentle speed variation: 1.08x on straights down to 0.76x at apex
-      const baseCruisingSpeed = avgSpeed * (1.08 - 0.32 * cornerFactor);
+      // Gentle speed variation: ~1.04x on straights dipping smoothly to ~0.75x at corner apex
+      const baseCruisingSpeed = avgSpeed * (1.04 - 0.29 * cornerFactor);
 
       // Smoothly interpolate hover multiplier:
-      // When hovered: gently decelerate to 0 (rate = 2.5/s, stops in ~0.4s)
-      // When unhovered: smoothly accelerate back to 1 (rate = 2.0/s, ramps up in ~0.5s)
+      // When hovered: gently decelerate to 0 (stops in ~0.4s)
+      // When unhovered: smoothly accelerate back to 1 (ramps up in ~0.5s)
       const targetMultiplier = isCarHovered ? 0.0 : 1.0;
       const rate = isCarHovered ? 2.6 : 2.0;
       if (currentHoverMultiplier < targetMultiplier) {
@@ -1743,7 +1820,7 @@
       const currentSpeed = baseCruisingSpeed * currentHoverMultiplier;
 
       const stepDist = currentSpeed * dt;
-      carDistance = (carDistance + stepDist) % geo.totalPerimeter;
+      carDistance = ((carDistance + stepDist) % geo.totalPerimeter + geo.totalPerimeter) % geo.totalPerimeter;
 
       // Wheel rotation: in direction of vehicle movement (stops smoothly when vehicle stops)
       // Forward vehicle movement requires counter-clockwise (negative) wheel spin
@@ -1757,74 +1834,60 @@
         if (rw) rw.style.transform = `rotate(${wheelRotationDeg}deg)`;
       }
 
-      let x = 0, y = 0, rot = 0;
+      // Compute car center (cx, cy) and heading angle (rot) along the C2-continuous track
+      let cx = 0, cy = 0, rot = 0;
       const d = carDistance;
 
       if (d < s1) {
         // 1. Bottom straight (right to left, rot = 0deg)
-        const progress = d / geo.L_bottom;
-        x = (vw - cw - geo.r) - progress * geo.L_bottom;
-        y = vh - ch;
+        cx = (geo.maxX - geo.r) - d;
+        cy = geo.maxY;
         rot = 0;
       } else if (d < c1) {
         // Corner 1: Bottom-Left turning 0 -> 90deg
-        // Smooth sine ease for rotation:
-        const t = (d - s1) / geo.cornerLen;
-        const smoothT = (1 - Math.cos(t * Math.PI)) / 2;
-        rot = smoothT * 90;
-        const angle = t * (Math.PI / 2);
-        x = (geo.r * (1 - Math.sin(angle))) + (smoothT * ((ch - cw) / 2));
-        y = (vh - ch) - (geo.r * (1 - Math.cos(angle)));
+        const c = sampleCorner((d - s1) / geo.cornerLen);
+        cx = (geo.minX + geo.r) - geo.r * c.f;
+        cy = geo.maxY - geo.r * c.g;
+        rot = c.deg;
       } else if (d < s2) {
         // 2. Left straight (bottom to top, rot = 90deg)
-        const progress = (d - c1) / geo.L_left;
-        x = (ch - cw) / 2;
-        y = (vh - ch - geo.r) - progress * geo.L_left;
+        cx = geo.minX;
+        cy = (geo.maxY - geo.r) - (d - c1);
         rot = 90;
       } else if (d < c2) {
         // Corner 2: Top-Left turning 90 -> 180deg
-        const t = (d - s2) / geo.cornerLen;
-        const smoothT = (1 - Math.cos(t * Math.PI)) / 2;
-        rot = 90 + smoothT * 90;
-        const angle = t * (Math.PI / 2);
-        x = ((ch - cw) / 2) * (1 - smoothT) + (geo.r * (1 - Math.cos(angle)));
-        y = geo.topY + geo.r * (1 - Math.sin(angle));
+        const c = sampleCorner((d - s2) / geo.cornerLen);
+        cx = geo.minX + geo.r * c.g;
+        cy = (geo.minY + geo.r) - geo.r * c.f;
+        rot = 90 + c.deg;
       } else if (d < s3) {
         // 3. Top straight (left to right, rot = 180deg)
         // Riding right beneath navigation bar: wheels stay flush to bottom line of header
-        const progress = (d - c2) / geo.L_top;
-        x = geo.r + progress * geo.L_top;
-        y = geo.topY;
+        cx = (geo.minX + geo.r) + (d - c2);
+        cy = geo.minY;
         rot = 180;
       } else if (d < c3) {
         // Corner 3: Top-Right turning 180 -> 270deg
-        const t = (d - s3) / geo.cornerLen;
-        const smoothT = (1 - Math.cos(t * Math.PI)) / 2;
-        rot = 180 + smoothT * 90;
-        const angle = t * (Math.PI / 2);
-        const rightTargetX = vw - (cw + ch) / 2;
-        x = (vw - cw - geo.r) + (geo.r * Math.sin(angle)) + (smoothT * (rightTargetX - (vw - cw)));
-        y = geo.topY + geo.r * (1 - Math.cos(angle));
+        const c = sampleCorner((d - s3) / geo.cornerLen);
+        cx = (geo.maxX - geo.r) + geo.r * c.f;
+        cy = geo.minY + geo.r * c.g;
+        rot = 180 + c.deg;
       } else if (d < s4) {
         // 4. Right straight (top to bottom, rot = 270deg)
-        const progress = (d - c3) / geo.L_right;
-        x = vw - (cw + ch) / 2;
-        y = (geo.topY + geo.r) + progress * geo.L_right;
+        cx = geo.maxX;
+        cy = (geo.minY + geo.r) + (d - c3);
         rot = 270;
       } else {
-        // Corner 4: Bottom-Right turning 270 -> 360/0deg
-        const t = (d - s4) / geo.cornerLen;
-        const smoothT = (1 - Math.cos(t * Math.PI)) / 2;
-        rot = 270 + smoothT * 90;
-        const angle = t * (Math.PI / 2);
-        const rightStartX = vw - (cw + ch) / 2;
-        x = rightStartX + (smoothT * ((vw - cw - geo.r) - rightStartX)) + (geo.r * (1 - Math.cos(angle)));
-        y = (vh - ch - geo.r) + (geo.r * Math.sin(angle));
+        // Corner 4: Bottom-Right turning 270 -> 360/0deg (seamlessly rejoins Bottom straight)
+        const c = sampleCorner((d - s4) / geo.cornerLen);
+        cx = geo.maxX - geo.r * c.g;
+        cy = (geo.maxY - geo.r) + geo.r * c.f;
+        rot = 270 + c.deg;
       }
 
-      car.style.left = `${x}px`;
-      car.style.top = `${y}px`;
-      car.style.transform = `rotate(${rot}deg)`;
+      const x = cx - cw / 2;
+      const y = cy - ch / 2;
+      car.style.transform = `translate3d(${x}px, ${y}px, 0) rotate(${rot}deg)`;
     }
 
     let lastTime = 0;
@@ -1852,6 +1915,7 @@
           }
         });
       }
+      updateCarFrame(0);
       requestAnimationFrame(carLoop);
     }
 
