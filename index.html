@@ -1768,8 +1768,9 @@
       const fw = document.getElementById("car-front-wheel");
       const rw = document.getElementById("car-rear-wheel");
 
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
+      // Exclude scrollbar width/height so tires ride flush on the visible edges (especially right edge)
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const vh = document.documentElement.clientHeight || window.innerHeight;
       const cw = car.offsetWidth || 175;
       const ch = car.offsetHeight || 62.5;
 
